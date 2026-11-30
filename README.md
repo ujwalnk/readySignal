@@ -45,4 +45,6 @@ tests/           pytest (curl mocked) + jsdom frontend tests docs/            ar
 ## Verification status
 Run `pip install -r requirements-dev.txt && pytest && ruff check . && mypy app` yourself. Frontend tests need `cd tests/js && npm install` (dev-only; skipped if absent) and run the real `static/*.js` in jsdom, which does **not** compute layout: pixel-level fit of the widget, colours and real-browser clipboard behaviour must be checked by eye. The Docker image has not been built in the authoring environment (no Docker daemon).
 
-More: [images](docs/images.md) · [widget](docs/widget.md) · [architecture](docs/architecture.md) · [encryption](docs/encryption.md) · [operations](docs/operations.md) · [analytics](docs/analytics.md) · [security](docs/security.md)
+* **Inbound limit webhook:** `POST /hooks/limit` lets another tool report "session over, resets at 3:20 PM" and sets that account's cooldown to the next occurrence of that time → [docs/inbound-webhook.md](docs/inbound-webhook.md).
+
+More: [inbound webhook](docs/inbound-webhook.md) · [images](docs/images.md) · [widget](docs/widget.md) · [architecture](docs/architecture.md) · [encryption](docs/encryption.md) · [operations](docs/operations.md) · [analytics](docs/analytics.md) · [security](docs/security.md)

@@ -13,6 +13,8 @@ Two optional variables (see `.env.example`; both are passed through by `docker-c
 | `READY_SIGNAL_TIMEZONE` | IANA name (e.g. `Asia/Kolkata`). Authoritative time zone for dashboard times, the expiry editor, notification timestamps and statistics. Settings shows the field disabled with "Already set in environment variable". |
 | `SLACK_WEBHOOK_URL` | `https://` Slack incoming-webhook URL, used for notifications and test messages. Settings shows the field disabled with the same note, never the URL, and hides *Remove webhook*. The Slack enable switch, template, preview, test and retry settings stay editable. |
 
+A third, unrelated optional variable, `READY_SIGNAL_HOOK_TOKEN` (≥ 16 characters), protects the inbound limit webhook ([docs/inbound-webhook.md](inbound-webhook.md)); it is not a Settings field.
+
 Unset or empty means the GUI-managed value (stored encrypted) is used. Environment values are read **at start-up**: edit `.env` and run `docker compose up -d` (recreates the container; `restart` alone does not reload it). An invalid value stops the start-up with a clear message (`READY_SIGNAL_TIMEZONE is not a valid IANA time zone name…` / `SLACK_WEBHOOK_URL is not a valid https:// Slack incoming-webhook URL`; the webhook value is never printed). The backend ignores GUI attempts to change an environment-managed setting (the response lists it under `ignored`); the stored value is left untouched and becomes effective again if the variable is removed.
 
 ## Recovery

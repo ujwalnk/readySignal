@@ -65,6 +65,15 @@ class ReminderIn(BaseModel):
     prompt: str = ""
 
 
+class LimitHookIn(BaseModel):
+    """Inbound limit webhook. ``app`` is searched in account names, ``reset`` is a clock time (``3:20 PM``)."""
+
+    app: str = Field(max_length=100)
+    reset: str = Field(max_length=20)
+    event: str = Field(default="session_over", max_length=40)
+    window: str = Field(default="", max_length=100)  # informational only
+
+
 class StatsIn(BaseModel):
     enabled: bool
     confirm: bool = False
@@ -301,6 +310,24 @@ def create_app(
             headers={"Content-Disposition": 'attachment; filename="ready-signal-backup-encrypted.tar.gz"'},
         )
 
+    # ------------------------------------------------------------ inbound webhook
+    def hook_auth(request: Request) -> None:
+        """No token configured == open (like the widget: private-network deployment). Token set == required."""
+        expected = engine.env_hook_token
+        if not expected:
+            return
+        auth = request.headers.get("authorization", "")
+        supplied = request.headers.get("x-webhook-token") or (auth[7:] if auth.lower().startswith("bearer ") else "")
+        if not hmac.compare_digest(supplied.encode(), expected.encode()):
+            raise HTTPException(401, "missing or invalid webhook token")
+
+    hooks = APIRouter(prefix="/hooks", dependencies=[Depends(hook_auth)])
+
+    @hooks.post("/limit")
+    async def hook_limit(body: LimitHookIn) -> dict[str, Any]:
+        """External signal that an account hit its limit and resets at ``reset`` (next occurrence of that time)."""
+        return await engine.apply_limit_reset(body.app, body.reset, body.event, body.window)
+
     # ------------------------------------------------------------ images
     @app.get("/assets/icons/{asset_id}")
     async def icon(asset_id: str) -> Response:
@@ -342,6 +369,7 @@ def create_app(
         return HTMLResponse(html.replace("__THEME__", engine.config["theme"]).replace("__APP__", APP_NAME))
 
     app.include_router(wapi)
+    app.include_router(hooks)
     app.include_router(api)
     def _favicon() -> Response:
         return Response(

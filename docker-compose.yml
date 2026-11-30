@@ -17,6 +17,8 @@ services:
       # matching Settings fields become read-only. Changing them needs `docker compose up -d` (recreates the container).
       READY_SIGNAL_TIMEZONE: ${READY_SIGNAL_TIMEZONE:-}   # IANA name, e.g. Asia/Kolkata
       SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}           # Slack incoming-webhook URL (a secret: keep it in the untracked .env)
+      # Optional shared secret (>=16 chars) for the inbound limit webhook POST /hooks/limit. Empty == no token required.
+      READY_SIGNAL_HOOK_TOKEN: ${READY_SIGNAL_HOOK_TOKEN:-}
     # Alternative: Compose file-based secret (not an env var, so not visible in `docker inspect`)
     #   environment: { SECRET_FILE: /run/secrets/countdown_secret }
     #   secrets: [countdown_secret]

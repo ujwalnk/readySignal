@@ -43,6 +43,8 @@ ANALYTICS_FILE = "analytics.sqlite3"
 ASSETS_SUBDIR = Path("assets") / "icons"
 ENV_TIMEZONE = "READY_SIGNAL_TIMEZONE"
 ENV_WEBHOOK = "SLACK_WEBHOOK_URL"
+ENV_HOOK_TOKEN = "READY_SIGNAL_HOOK_TOKEN"  # optional shared secret for the inbound limit webhook (POST /hooks/limit)
+MIN_HOOK_TOKEN = 16
 KEEP_FINISHED_JOBS = 100
 
 
@@ -67,6 +69,8 @@ class PartialFailure(Exception):
 
 
 HHMM = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
+CLOCK_12H = re.compile(r"^(\d{1,2})(?::([0-5]\d))?\s*([ap])\.?m\.?$", re.IGNORECASE)
+LIMIT_EVENTS = ("session_over",)
 MAX_PENDING_REMINDERS = 50
 
 
@@ -114,6 +118,39 @@ def resolve_local_time(text: str, tz_name: str, occurrence: str | None = None) -
     return utc_first if occurrence == "earlier" else utc_second
 
 
+def parse_clock_time(text: str) -> tuple[int, int]:
+    """``"3:20 PM"`` / ``"3:20pm"`` / ``"3 PM"`` / ``"15:20"`` -> (hour, minute) on a 24-hour clock."""
+    t = (text or "").strip() if isinstance(text, str) else ""
+    m = CLOCK_12H.match(t)
+    if m:
+        hour, minute, ampm = int(m.group(1)), int(m.group(2) or 0), m.group(3).lower()
+        if not 1 <= hour <= 12:
+            raise ValidationFailed("reset must be a time like '3:20 PM' or '15:20'")
+        return (hour % 12) + (12 if ampm == "p" else 0), minute
+    m = HHMM.match(t)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    raise ValidationFailed("reset must be a time like '3:20 PM' or '15:20'")
+
+
+def next_occurrence(hour: int, minute: int, tz_name: str, now: datetime) -> datetime:
+    """The soonest UTC instant after ``now`` at which the wall clock in ``tz_name`` reads ``hour:minute``.
+
+    Today if that time is still ahead, otherwise tomorrow. A local time that does not exist on a day (DST gap) is
+    skipped to the next day; one that occurs twice (DST overlap) uses the earlier occurrence.
+    """
+    day = now.astimezone(ZoneInfo(tz_name)).date()
+    for offset in range(3):
+        d = day + timedelta(days=offset)
+        try:
+            at = resolve_local_time(f"{d.isoformat()}T{hour:02d}:{minute:02d}", tz_name, "earlier")
+        except ValidationFailed:
+            continue
+        if at > now:
+            return at
+    raise ValidationFailed("could not work out the next occurrence of that time")  # unreachable in practice
+
+
 class Engine:
     def __init__(
         self,
@@ -126,6 +163,7 @@ class Engine:
         self._env = env  # None == the process environment, read at load()
         self.env_timezone = ""  # effective values from READY_SIGNAL_TIMEZONE / SLACK_WEBHOOK_URL ("" == not managed)
         self.env_webhook = ""
+        self.env_hook_token = ""  # READY_SIGNAL_HOOK_TOKEN: when set, POST /hooks/limit requires it
         self.clock = clock
         self.keyring = Keyring(secret)  # raises SecretError when invalid
         self.lock = asyncio.Lock()  # config / accounts / state
@@ -200,7 +238,10 @@ class Engine:
                 notify.validate_webhook_url(hook)
             except ValueError:
                 raise ConfigError(f"{ENV_WEBHOOK} is not a valid https:// Slack incoming-webhook URL") from None
-        self.env_timezone, self.env_webhook = tz, hook
+        token = (env.get(ENV_HOOK_TOKEN) or "").strip()
+        if token and len(token) < MIN_HOOK_TOKEN:
+            raise ConfigError(f"{ENV_HOOK_TOKEN} must be at least {MIN_HOOK_TOKEN} characters")
+        self.env_timezone, self.env_webhook, self.env_hook_token = tz, hook, token
 
     @property
     def timezone_name(self) -> str:
@@ -705,6 +746,57 @@ class Engine:
                     self._process_expiry_locked(account_id, now)  # same path as a natural expiry
             self.wake.set()  # the scheduler recomputes its next deadline
             return {**self.view(acct, now), "changed": True, "warnings": []}
+
+    async def apply_limit_reset(
+        self, app_name: str, reset: str, event: str = "session_over", window: str = ""
+    ) -> dict[str, Any]:
+        """Inbound webhook: an external service says an account's limit was hit and resets at ``reset``.
+
+        ``app_name`` is searched in the (non-archived) account names, case-insensitively: an exact match wins, otherwise
+        the name must *contain* it; zero matches -> NotFound, several -> Conflict. ``reset`` is a wall-clock time in the
+        effective zone and means its soonest future occurrence (today, or tomorrow if already past). An available
+        account starts a cooldown ending then; a running one has its expiry moved there (no reset counted, same path
+        as ``set_expiry``). ``window`` is informational only. Slack is notified at the reset time as for any cooldown.
+        """
+        if event not in LIMIT_EVENTS:
+            raise ValidationFailed(f"unsupported event; expected one of: {', '.join(LIMIT_EVENTS)}")
+        hour, minute = parse_clock_time(reset)
+        needle = " ".join((app_name or "").split()).casefold()
+        if not needle:
+            raise ValidationFailed("app must be the name of an account")
+        async with self.lock:
+            now = self.clock()
+            live = [a for a in self.accounts["accounts"] if not a["archived"]]
+            exact = [a for a in live if " ".join(a["name"].split()).casefold() == needle]
+            hits = exact or [a for a in live if needle in " ".join(a["name"].split()).casefold()]
+            if not hits:
+                raise NotFound("no active account has that name")
+            if len(hits) > 1:
+                raise Conflict("more than one account matches that app name; use a more specific one")
+            acct = hits[0]
+            account_id = acct["id"]
+            target = next_occurrence(hour, minute, self.timezone_name, now).replace(microsecond=0)
+            async with self.nlock:
+                self._process_expiry_locked(account_id, now)  # settle a lapsed-but-unprocessed expiry first
+            timer = self.state["timers"].get(account_id)
+            if timer and timer["status"] == "cooling" and parse_iso(timer["ts_expired"]) > now:
+                if iso(target) == timer["ts_expired"]:
+                    action, result = "unchanged", self.view(acct, now)
+                else:
+                    new = copy.deepcopy(self.state)
+                    new["timers"][account_id].update(ts_expired=iso(target), expiry_id=new_id(), expiry_processed=False)
+                    self._commit("state", new)  # new expiry_id supersedes the old deadline; no reset is counted
+                    self.wake.set()
+                    action, result = "moved", self.view(acct, now)
+            else:
+                action, result = "started", self._start_locked(acct, now, target)
+            return {
+                "account": acct["name"],
+                "action": action,
+                "status": result["status"],
+                "reset_at": result["ts_expired"],
+                "window": window,
+            }
 
     def _process_expiry_locked(self, account_id: str, now: datetime) -> bool:
         """Caller holds self.lock and self.nlock. Order: job first, then state, so a crash re-runs safely."""
